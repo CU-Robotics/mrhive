@@ -63,6 +63,14 @@ impl CameraModel {
         intrinsics.intrinsics.as_ptr()
     }
 
+    /// Image dimensions `[width, height]`, in pixels, that the model was calibrated at.
+    pub fn imagersize(&self) -> [u32; 2] {
+        let model = unsafe { self.handle.as_ref() };
+        let intrinsics = unsafe { model.__bindgen_anon_1.i.as_ref() };
+
+        intrinsics.imagersize
+    }
+
     /// Exposes the underlying reference frame contained in the camera model.
     pub(crate) fn rt_cam_ref(&self) -> &[f64; 6] {
         let model = unsafe { self.handle.as_ref() };
@@ -83,3 +91,33 @@ impl Drop for CameraModel {
         unsafe { sys::mrcal_free_cameramodel(&raw mut ptr) };
     }
 }
+
+impl Clone for CameraModel {
+    fn clone(&self) -> Self {
+        // ported from mrcal upstream: mrcal_cameramodel_clone
+        let num_intrinsics = unsafe { sys::mrcal_lensmodel_num_params(self.lensmodel()) };
+        let num_intrinsics =
+            usize::try_from(num_intrinsics).expect("valid model has positive parameter count");
+        let num_bytes =
+            size_of::<sys::mrcal_cameramodel_VOID_t>() + num_intrinsics * size_of::<f64>();
+
+        // must use libc malloc for parity with Drop implementation
+        let dst = unsafe { libc::malloc(num_bytes) }.cast::<sys::mrcal_cameramodel_VOID_t>();
+        let dst = NonNull::new(dst).expect("out of memory cloning CameraModel");
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                self.handle.as_ptr().cast::<u8>(),
+                dst.as_ptr().cast::<u8>(),
+                num_bytes,
+            )
+        };
+
+        Self {
+            handle: dst,
+            path: self.path.clone(),
+        }
+    }
+}
+
+unsafe impl Send for CameraModel {}
+unsafe impl Sync for CameraModel {}
