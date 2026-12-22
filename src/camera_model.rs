@@ -5,6 +5,13 @@ use std::fmt;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::ptr::NonNull;
+use std::sync::{Mutex, PoisonError};
+
+/// mrcal's cameramodel parser (`cameramodel-parser.re`) keeps its re2c tag pointers
+/// in file-level statics, so two threads parsing at once corrupt each other's token
+/// bounds (bogus parse errors, or a segfault from a garbage-sized stack array).
+/// Every call into the parser must hold this lock.
+static PARSER_LOCK: Mutex<()> = Mutex::new(());
 
 /// Loads and stores an mrcal `.cameramodel` for further use.
 pub struct CameraModel {
@@ -17,7 +24,11 @@ impl CameraModel {
     pub fn read_from_file(path: impl AsRef<Path>) -> Result<Self, MrcalError> {
         let c_path = CString::new(path.as_ref().as_os_str().as_bytes())?;
 
-        let model = unsafe { sys::mrcal_read_cameramodel_file(c_path.as_ptr()) };
+        let model = {
+            // the lock guards no data, so a poisoned lock is still safe to reuse
+            let _parser_guard = PARSER_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+            unsafe { sys::mrcal_read_cameramodel_file(c_path.as_ptr()) }
+        };
 
         if model.is_null() {
             return Err(MrcalError::Other(format!(
