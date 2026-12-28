@@ -157,6 +157,44 @@ impl CameraModel {
         intrinsics.imagersize
     }
 
+    /// Projects points in the camera frame to pixels.
+    ///
+    /// Only the direction of a point matters, so `[x / z, y / z, 1.0]` gives the same pixel as
+    /// `[x, y, z]`. Points outside the field of view give undefined pixels, not errors.
+    pub fn project(&self, points: &[[f64; 3]]) -> Result<Vec<[f64; 2]>, MrcalError> {
+        // the arrays are passed to mrcal as its own point types
+        const {
+            assert!(size_of::<[f64; 3]>() == size_of::<sys::mrcal_point3_t>());
+            assert!(align_of::<[f64; 3]>() == align_of::<sys::mrcal_point3_t>());
+            assert!(size_of::<[f64; 2]>() == size_of::<sys::mrcal_point2_t>());
+            assert!(align_of::<[f64; 2]>() == align_of::<sys::mrcal_point2_t>());
+        }
+
+        let count = i32::try_from(points.len())
+            .map_err(|_| MrcalError::Other("too many points to project".into()))?;
+        let mut pixels = vec![[0.0; 2]; points.len()];
+
+        // SAFETY: both buffers hold `count` points with mrcal's layout, the gradients are optional,
+        // and the intrinsics match the lens model because they come from the same camera model.
+        let ok = unsafe {
+            sys::mrcal_project(
+                pixels.as_mut_ptr().cast(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                points.as_ptr().cast(),
+                count,
+                self.lensmodel(),
+                self.intrinsics_ptr(),
+            )
+        };
+
+        if ok {
+            Ok(pixels)
+        } else {
+            Err(MrcalError::Other("could not project points".into()))
+        }
+    }
+
     /// Exposes the underlying reference frame contained in the camera model.
     pub(crate) fn rt_cam_ref(&self) -> &[f64; 6] {
         let model = unsafe { self.handle.as_ref() };
@@ -217,24 +255,6 @@ mod tests {
     ];
     const RT: [f64; 6] = [0.001, -0.002, 0.003, -0.059, 0.0001, 0.0002];
 
-    fn project(m: &CameraModel, p: [f64; 3]) -> [f64; 2] {
-        let mut q: sys::mrcal_point2_t = unsafe { std::mem::zeroed() };
-        let mut v: sys::mrcal_point3_t = unsafe { std::mem::zeroed() };
-        unsafe { std::ptr::write((&raw mut v).cast::<[f64; 3]>(), p) };
-        assert!(unsafe {
-            sys::mrcal_project(
-                &raw mut q,
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-                &raw const v,
-                1,
-                m.lensmodel(),
-                m.intrinsics_ptr(),
-            )
-        });
-        unsafe { std::ptr::read((&raw const q).cast::<[f64; 2]>()) }
-    }
-
     #[test]
     fn opencv5_projects_and_survives_file_roundtrip() {
         let m = CameraModel::from_parts(&Lens::Opencv5(P), [1280, 720], RT).unwrap();
@@ -243,7 +263,7 @@ mod tests {
         let f = 1.0 + P[4] * r + P[5] * r * r + P[8] * r * r * r;
         let u = P[0] * (x * f + 2.0 * P[6] * x * y + P[7] * (r + 2.0 * x * x)) + P[2];
         let v = P[1] * (y * f + P[6] * (r + 2.0 * y * y) + 2.0 * P[7] * x * y) + P[3];
-        let q = project(&m, [x, y, 1.0]);
+        let q = m.project(&[[x, y, 1.0]]).unwrap()[0];
         assert!(
             (q[0] - u).abs() < 1e-9 && (q[1] - v).abs() < 1e-9,
             "{q:?} vs {u},{v}"
@@ -259,8 +279,21 @@ mod tests {
         for (a, b) in back.rt_cam_ref().iter().zip(RT) {
             assert!((a - b).abs() < 1e-9);
         }
-        let q2 = project(&back, [x, y, 1.0]);
+        let q2 = back.project(&[[x, y, 1.0]]).unwrap()[0];
         assert!((q[0] - q2[0]).abs() < 1e-6 && (q[1] - q2[1]).abs() < 1e-6);
+    }
+
+    #[test]
+    fn projects_several_points() {
+        let m = CameraModel::from_parts(&Lens::Pinhole([100.0, 200.0, 10.0, 20.0]), [64, 48], RT)
+            .unwrap();
+
+        assert_eq!(
+            m.project(&[[0.5, 0.25, 1.0], [0.0, 0.0, 3.0], [1.0, 0.5, 2.0]])
+                .unwrap(),
+            [[60.0, 70.0], [10.0, 20.0], [60.0, 70.0]]
+        );
+        assert!(m.project(&[]).unwrap().is_empty());
     }
 
     #[test]
